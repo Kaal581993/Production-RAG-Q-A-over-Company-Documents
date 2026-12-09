@@ -8,6 +8,7 @@ A production-oriented, permission-aware **Retrieval-Augmented Generation (RAG)**
 
 - [Problem Statement](#problem-statement)
 - [Approaches & Architecture](#approaches--architecture)
+- [Evaluation Metrics & Implementation Status](#evaluation-metrics--implementation-status)
 - [Video Walkthrough](#video-walkthrough)
 - [Step-by-Step Visual Workflow](#step-by-step-visual-workflow)
 - [Running All Services Locally](#running-all-services-locally)
@@ -23,19 +24,20 @@ Full specification: [problem_statement.md](./problem_statement.md)
 
 Enterprise teams store policies, financial reports, HR handbooks, and engineering runbooks across heterogeneous file formats (`.pdf`, `.docx`, `.md`, `.txt`) with strict departmental access boundaries. A naive RAG pipeline breaks in production due to fixed-size chunking splitting tables/headings, pure semantic search missing exact terms, hallucinated answers without citations, and **permission leaks** where restricted text reaches the LLM prompt.
 
-The system solves two core parts:
+The specification defines two core parts:
 
 1. **Part A — Ingestion & Hybrid Retrieval Setup**
    - Ingest `.pdf`, `.docx`, `.md`, and `.txt` documents from a folder hierarchy with metadata (`doc_id`, `title`, `department`, `sensitivity`, `allowed_roles`, `last_updated`).
-   - Chunk documents **by structure** (headings, sections, code fences) rather than blind fixed-size token windows, preserving `headingPath` context.
+   - Chunk documents **by structure** (headings, sections, code fences, tables) rather than blind fixed-size token windows, preserving `headingPath` context (e.g., `Travel Policy > Meals`).
    - Default any undeclared access rule to the **most restrictive** setting (`restricted`), never `public`.
    - Combine **semantic vector search** and **BM25 keyword search** using **Reciprocal Rank Fusion (RRF)** to return the top-$K$ chunks ($K=5$).
 
-2. **Part B — Grounded Answers, RBAC Enforcement & Tracing**
+2. **Part B — Grounded Answers, RBAC Enforcement, Tracing & CI Evals**
    - Accept `(question, userRole)` and enforce access control **inside the retrieval query** before any chunk reaches the LLM.
    - Return inline citations (`[1]`, `[2]`) mapped to `{ ref, docId, title, chunkId, excerpt }`.
    - Decline safely (`"I don't have enough information to answer that."`, `grounded: false`, `citations: []`) when evidence is missing or blocked by role permissions—without revealing that restricted documents exist.
-   - Generate a unique `traceId` per answer to support end-to-end latency and pipeline debugging.
+   - Generate a unique `traceId` per answer recording stage latencies (`embedding_query`, `pgvector_search`, `bm25_search`, `rrf_fusion`, `llm_generate`).
+   - Track retrieval & safety metrics (`Recall@K`, `MRR`, `Answer correctness`, `Citation accuracy`, `Faithfulness`, `Permission leak rate = 0`, `p50/p95 Latency`) via an automated CI eval gate.
 
 ---
 
@@ -65,7 +67,7 @@ flowchart LR
 
 ### 2. Structure-Aware Chunking (`ChunkingService`)
 - Maintains a hierarchical `headingStack` (e.g., `Travel Policy > Meals`) and tracks fenced code blocks (` ``` ` / `~~~ `) so `#` comments inside code are never misclassified as headings.
-- Splits long sections only at paragraph boundaries once target chunk size (~350+ words) is reached, while prepending the heading context to aid BM25 matching.
+- Protects Markdown tables (`| ... |`) and splits long sections only at paragraph boundaries once target chunk size (~350+ words) is reached, while prepending the heading path to aid BM25 matching.
 - Normalizes missing/blank sensitivity to `"Restricted"` and null role lists to empty immutable lists (`List.of()`).
 
 ### 3. Embedding Generation & Dimension Guard (`EmbeddingService`)
@@ -90,13 +92,32 @@ flowchart LR
 
 ---
 
+## Evaluation Metrics & Implementation Status
+
+The assignment rubric in [problem_statement.md](./problem_statement.md) evaluates production RAG quality across six dimensions:
+
+| Metric | What It Checks |
+| ------ | -------------- |
+| **Recall@K and MRR** | Expected source document appears in the top-$K$ retrieved chunks |
+| **Answer correctness** | Answer contains the expected factual claim |
+| **Citation accuracy** | Citations match the expected `docId` and chunk |
+| **Faithfulness** | Every claim is supported by the retrieved context |
+| **Permission leak rate** | Restricted content leaks into retrieval, prompt, answer, or citations (must be `0`) |
+| **Latency (p50 / p95)** | End-to-end and per-stage execution times |
+
+**Current Repository Scope**:
+- **Implemented**: Java 25 / Micronaut backend services (`DocumentLoaderService`, `ChunkingService`, `EmbeddingService`, `VectorStoreService`, `BM25Service`, `HybridSearchService`, `QaEngineService`, `TracingService`), `RagController` HTTP endpoints, `EvalQuestion` model + JUnit 5 unit tests under `src/test/java/com/llm/app/`, TanStack React UI, `run-all.sh`, and GitHub Pages workflow.
+- **Pending from `problem_statement.md`**: Persistence backing for `TracingService` / `POST /api/clear`, the 30+ document sample corpus & 25+ question CI eval gate workflow, and the comparative chunking/retrieval Jupyter notebook.
+
+---
+
 ## Video Walkthrough
 
-Inline animated walkthrough of the end-to-end flow (ingestion -> grounded citation Q&A -> intern vs. finance permission gating -> trace & health inspection -> dark mode & API guide):
+Live interactive 24 fps browser screencast capturing real cursor navigation, live form input, loading states, clickable `[1]`/`[2]` citations, `intern` vs. `finance` RBAC gating on the same query, trace & health inspection, and live Light-to-Dark theme switching:
 
-![CompanyDoc Production RAG Workflow Walkthrough](./docs/media/workflow-demo.gif)
+![CompanyDoc Production RAG Live Interactive Workflow](./docs/media/workflow-demo.gif)
 
-- Download / play full H.264 MP4 video: [docs/media/workflow-demo.mp4](./docs/media/workflow-demo.mp4)
+- Download / play full H.264 MP4 screencast (1440×900, 24 fps): [docs/media/workflow-demo.mp4](./docs/media/workflow-demo.mp4)
 
 ---
 
@@ -211,7 +232,8 @@ What it does:
 │   ├── src/routes/                      # /, /documents, /traces, /about, __root.tsx
 │   └── vite.config.ts                   # /api proxy + GitHub Pages SPA build config
 ├── scripts/setup-github-pages.sh        # Garuda Linux gh CLI + GitHub Pages bootstrapper
-├── src/main/java/com/llm/app/           # Micronaut controller, models, services, exceptions
+├── src/main/java/com/llm/app/           # Micronaut controller, models, services, exceptions, eval
+├── src/test/java/com/llm/app/           # JUnit 5 test suite
 ├── problem_statement.md                 # Assignment specification & metrics rubric
 └── run-all.sh                           # Start Ollama, Micronaut backend, and frontend together
 ```
