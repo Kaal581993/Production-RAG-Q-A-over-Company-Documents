@@ -33,7 +33,7 @@ dependencies {
     implementation("io.micronaut.validation:micronaut-validation")
     implementation("org.apache.lucene:lucene-core:8.11.3")
     implementation("org.apache.lucene:lucene-queryparser:8.11.3")
-    implementation("org.apache.lucene:lucene-analysis-common:8.11.3")
+    implementation("org.apache.lucene:lucene-analyzers-common:8.11.3")
     implementation("jakarta.validation:jakarta.validation-api")
     runtimeOnly("ch.qos.logback:logback-classic")
     runtimeOnly("com.h2database:h2")
@@ -42,6 +42,7 @@ dependencies {
     testImplementation("org.junit.jupiter:junit-jupiter-params")
     testImplementation("org.junit.platform:junit-platform-suite-engine")
     testImplementation("org.mockito:mockito-core")
+    testImplementation("org.mockito:mockito-junit-jupiter")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 

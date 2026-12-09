@@ -53,7 +53,9 @@ const ApiGuidePage = () => {
 	return (
 		<main className="page-wrap px-4 pb-12 pt-8">
 			<section className="island-shell rise-in mb-7 rounded-3xl p-6 sm:p-8">
-				<p className="island-kicker m-0 mb-1.5">Backend Integration Reference</p>
+				<p className="island-kicker m-0 mb-1.5">
+					Backend Integration Reference
+				</p>
 				<h1 className="display-title m-0 mb-2 text-2xl font-extrabold text-[var(--sea-ink)] sm:text-3xl">
 					RagController API Mapping
 				</h1>
