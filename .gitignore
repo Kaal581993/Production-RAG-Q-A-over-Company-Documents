@@ -14,3 +14,9 @@ build/
 # Tooling
 .idea/
 .DS_Store
+# Logs & Frontend build artifacts
+.logs/
+frontend/node_modules/
+frontend/dist/
+frontend/.netlify/
+frontend/.output/

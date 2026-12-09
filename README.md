@@ -1,107 +1,217 @@
-## Micronaut 5.2.8 Documentation
+# CompanyDoc Production RAG
 
-- [User Guide](https://docs.micronaut.io/5.2.8/guide/index.html)
-- [API Reference](https://docs.micronaut.io/5.2.8/api/index.html)
-- [Configuration Reference](https://docs.micronaut.io/5.2.8/guide/configurationreference.html)
-- [Micronaut Guides](https://guides.micronaut.io/index.html)
+A production-oriented, permission-aware **Retrieval-Augmented Generation (RAG)** system over company documents, built with **Java 25 + Micronaut + LangChain4j + Apache Lucene BM25 + pgvector + Ollama** on the backend and a **React + TanStack Start / Router / Query + Tailwind CSS v4** frontend with Light/Dark/System themes.
+
 ---
 
-- [Shadow Gradle Plugin](https://gradleup.com/shadow/)
-- [Micronaut Gradle Plugin documentation](https://micronaut-projects.github.io/micronaut-gradle-plugin/latest/)
-- [GraalVM Gradle Plugin documentation](https://graalvm.github.io/native-build-tools/latest/gradle-plugin.html)
-## Feature serialization-jackson documentation
+## Table of Contents
 
+- [Problem Statement](#problem-statement)
+- [Approaches & Architecture](#approaches--architecture)
+- [Video Walkthrough](#video-walkthrough)
+- [Step-by-Step Visual Workflow](#step-by-step-visual-workflow)
+- [Running All Services Locally](#running-all-services-locally)
+- [API Endpoints (`RagController`)](#api-endpoints-ragcontroller)
+- [GitHub Pages Deployment (Garuda Linux + `gh` CLI)](#github-pages-deployment-garuda-linux--gh-cli)
+- [Project Structure](#project-structure)
 
-- [Micronaut Serialization Jackson Core documentation](https://micronaut-projects.github.io/micronaut-serialization/latest/guide/)
+---
 
+## Problem Statement
 
-## Feature micronaut-aot documentation
+Full specification: [problem_statement.md](./problem_statement.md)
 
+Enterprise teams store policies, financial reports, HR handbooks, and engineering runbooks across heterogeneous file formats (`.pdf`, `.docx`, `.md`, `.txt`) with strict departmental access boundaries. A naive RAG pipeline breaks in production due to fixed-size chunking splitting tables/headings, pure semantic search missing exact terms, hallucinated answers without citations, and **permission leaks** where restricted text reaches the LLM prompt.
 
-- [Micronaut AOT documentation](https://micronaut-projects.github.io/micronaut-aot/latest/guide/)
+The system solves two core parts:
 
+1. **Part A — Ingestion & Hybrid Retrieval Setup**
+   - Ingest `.pdf`, `.docx`, `.md`, and `.txt` documents from a folder hierarchy with metadata (`doc_id`, `title`, `department`, `sensitivity`, `allowed_roles`, `last_updated`).
+   - Chunk documents **by structure** (headings, sections, code fences) rather than blind fixed-size token windows, preserving `headingPath` context.
+   - Default any undeclared access rule to the **most restrictive** setting (`restricted`), never `public`.
+   - Combine **semantic vector search** and **BM25 keyword search** using **Reciprocal Rank Fusion (RRF)** to return the top-$K$ chunks ($K=5$).
 
-## Feature json-schema documentation
+2. **Part B — Grounded Answers, RBAC Enforcement & Tracing**
+   - Accept `(question, userRole)` and enforce access control **inside the retrieval query** before any chunk reaches the LLM.
+   - Return inline citations (`[1]`, `[2]`) mapped to `{ ref, docId, title, chunkId, excerpt }`.
+   - Decline safely (`"I don't have enough information to answer that."`, `grounded: false`, `citations: []`) when evidence is missing or blocked by role permissions—without revealing that restricted documents exist.
+   - Generate a unique `traceId` per answer to support end-to-end latency and pipeline debugging.
 
+---
 
-- [Micronaut JSON Schema documentation](https://micronaut-projects.github.io/micronaut-json-schema/latest/guide/)
+## Approaches & Architecture
 
+```mermaid
+flowchart LR
+    Docs["Company Docs\n(.pdf, .docx, .md, .txt)"] --> Loader["DocumentLoaderService\n(PDFBox / POI / Files)"]
+    Loader --> Chunker["ChunkingService\n(Heading Stack & Fence-Aware)"]
+    Chunker --> Embed["EmbeddingService\n(Ollama mxbai-embed-large + Cache)"]
+    Embed --> PgVec["VectorStoreService\n(pgvector + RBAC Filter)"]
+    Chunker --> BM25["BM25Service\n(Lucene RAMDirectory + RBAC Filter)"]
 
-- [https://json-schema.org/learn/getting-started-step-by-step](https://json-schema.org/learn/getting-started-step-by-step)
+    User["User Question + userRole\n(TanStack React UI)"] --> API["RagController\n(/api/*)"]
+    API --> QaEngine["QaEngineService"]
+    QaEngine --> Hybrid["HybridSearchService\n(RRF: 1 / (60 + rank))"]
+    PgVec --> Hybrid
+    BM25 --> Hybrid
+    Hybrid --> Prompt["Strict Context-Only Prompt\n+ ChatModel"]
+    Prompt --> Response["QaResponse\n(answer, citations, grounded, traceId)"]
+    QaEngine --> Trace["TracingService"]
+```
 
+### 1. Multi-Format Document Loading (`DocumentLoaderService`)
+- Recursively walks the target folder (`Files.walk`), supporting `.pdf` (Apache PDFBox `PDFTextStripper`), `.docx` (Apache POI `XWPFDocument`, converting Word `Heading N` paragraph styles into Markdown `#` headings), `.md`, and `.txt`.
+- Extracts document title metadata (PDF `PDDocumentInformation`, DOCX core properties, or filename fallback) and filesystem `lastUpdated` timestamps.
 
-## Feature http-server-jdk documentation
+### 2. Structure-Aware Chunking (`ChunkingService`)
+- Maintains a hierarchical `headingStack` (e.g., `Travel Policy > Meals`) and tracks fenced code blocks (` ``` ` / `~~~ `) so `#` comments inside code are never misclassified as headings.
+- Splits long sections only at paragraph boundaries once target chunk size (~350+ words) is reached, while prepending the heading context to aid BM25 matching.
+- Normalizes missing/blank sensitivity to `"Restricted"` and null role lists to empty immutable lists (`List.of()`).
 
+### 3. Embedding Generation & Dimension Guard (`EmbeddingService`)
+- Uses LangChain4j `EmbeddingModel` (configured for local Ollama `mxbai-embed-large` in `application.properties`).
+- Caches embeddings in a thread-safe `ConcurrentHashMap` and validates vector dimensions before storage so mixed dimensions never corrupt vector queries.
 
-- [Micronaut Built-In Java HTTP Server Runtime documentation](https://micronaut-projects.github.io/micronaut-servlet/latest/guide/#httpServer)
+### 4. Pre-LLM Permission Filtering + Hybrid RRF (`VectorStoreService`, `BM25Service`, `HybridSearchService`)
+- **Zero-leak RBAC filter at query time**:
+  - **Vector Store**: Applies `MetadataFilterBuilder.metadataKey("allowedRoles").containsString(userRole).or(metadataKey("sensitivity").isEqualTo("public"))` directly inside `EmbeddingSearchRequest`.
+  - **BM25 (Lucene)**: Combines the parsed `chunkText` query (`Occur.MUST`) with a Lucene `Occur.FILTER` clause matching `allowedRoles:userRole` OR `sensitivity:public`.
+- **Reciprocal Rank Fusion (RRF)**: Fetches top $N = \max(3K, 20)$ candidates from each retriever, computes
+  $$\text{RRF}(d) = \sum_{r \in \{\text{semantic}, \text{bm25}\}} \frac{1}{k + \text{rank}_r(d)} \quad (k = 60)$$
+  and returns the top $K$ fused chunks.
 
+### 5. Grounded Q&A & Citation Extraction (`QaEngineService`)
+- Instructs the `ChatModel` to answer **only** from numbered context blocks (`[1]`, `[2]`, ...) and otherwise reply verbatim with `"I don't have enough information to answer that."`.
+- Parses `[ref]` markers via regex (`\[(\d+)\]`) into structured `Citation` objects containing `docId`, `title`, `chunkId`, and a source `excerpt`, while flagging `grounded: false` on refusals or empty retrievals.
 
-- [https://docs.oracle.com/javase/8/docs/jre/api/net/httpserver/spec/com/sun/net/httpserver/HttpServer.html](https://docs.oracle.com/javase/8/docs/jre/api/net/httpserver/spec/com/sun/net/httpserver/HttpServer.html)
+### 6. TanStack React Frontend (`frontend/`)
+- Built with **TanStack Start**, **TanStack Router** (type-safe file routes: `/`, `/documents`, `/traces`, `/about`), **TanStack Query** (health polling, mutations, trace caching), and **Tailwind CSS v4** with a Light / Dark / System theme switcher.
+- Proxies `/api/*` to Micronaut (`localhost:8080`) in development and supports static SPA deployment on GitHub Pages (`GITHUB_PAGES=true`).
 
+---
 
-## Feature json-schema-validation documentation
+## Video Walkthrough
 
+Inline animated walkthrough of the end-to-end flow (ingestion -> grounded citation Q&A -> intern vs. finance permission gating -> trace & health inspection -> dark mode & API guide):
 
-- [Micronaut JSON Schema Validation documentation](https://micronaut-projects.github.io/micronaut-json-schema/latest/guide/index.html#validation)
+![CompanyDoc Production RAG Workflow Walkthrough](./docs/media/workflow-demo.gif)
 
+- Download / play full H.264 MP4 video: [docs/media/workflow-demo.mp4](./docs/media/workflow-demo.mp4)
 
-## Feature mcp-http documentation
+---
 
+## Step-by-Step Visual Workflow
 
-- [Micronaut MCP HTTP documentation](https://micronaut-projects.github.io/micronaut-mcp/latest/guide/#server)
+### Step 1 — Ingest Documents with Department & RBAC Metadata (`/documents`)
+Configure the server-side folder path, department (`Finance`), sensitivity (`confidential`), and `allowedRoles` (`finance`, `exec`), then submit `POST /api/documents`. The UI displays the loaded count, status banner, and session ingestion log.
 
+![Step 1: Document Ingestion](./docs/media/step-1-ingest-documents.png)
 
-- [https://modelcontextprotocol.io](https://modelcontextprotocol.io)
+### Step 2 — Ask a Policy Question with Grounded Citations (`/`)
+Select the `employee` role, submit a question (`POST /api/ask`), and inspect the grounded answer with clickable `[1]` / `[2]` citation chips, source chunk excerpts, and the linked `traceId`.
 
+![Step 2: Grounded Q&A with Citations](./docs/media/step-2-qa-grounded-citations.png)
 
-## Feature http-client documentation
+### Step 3 — Permission-Aware Retrieval Comparison (`intern` vs `finance`)
+Asking `"What was Q3 revenue and operating margin?"` as `intern` returns a safe refusal (`Ungrounded`, 0 citations), whereas switching to `finance` retrieves the confidential report and answers with `[1] fin_q3_report.pdf`.
 
+![Step 3: RBAC Permission Comparison](./docs/media/step-3-rbac-permission-comparison.png)
 
-- [Micronaut HTTP Client documentation](https://docs.micronaut.io/latest/guide/index.html#nettyHttpClient)
+### Step 4 — Inspect Request Traces & Backend Health (`/traces`)
+Clicking any `traceId` chip opens `/traces?traceId=...`, displaying total latency, per-stage latency bars (`embedding_query`, `pgvector_search`, `bm25_search`, `rrf_fusion`, `llm_generate`), live `/api/health` status, and an optional API target override.
 
+![Step 4: Traces and System Health](./docs/media/step-4-traces-and-health.png)
 
-## Feature junit-params documentation
+### Step 5 — Modern Dark Mode Q&A Workspace
+Use the top-right `Light / Dark / System` segmented toggle to switch instantaneously between crisp Light mode and Obsidian Dark mode.
 
+![Step 5: Dark Mode Q&A](./docs/media/step-5-dark-mode-qa.png)
 
-- [https://junit.org/junit5/docs/current/user-guide/#writing-tests-parameterized-tests](https://junit.org/junit5/docs/current/user-guide/#writing-tests-parameterized-tests)
+### Step 6 — `RagController` API Reference (`/about`)
+Built-in API guide documenting every endpoint, request payload, and response model exposed by `RagController.java`.
 
+![Step 6: API Guide in Dark Mode](./docs/media/step-6-api-guide-dark.png)
 
-## Feature validation documentation
+---
 
+## Running All Services Locally
 
-- [Micronaut Validation documentation](https://micronaut-projects.github.io/micronaut-validation/latest/guide/)
+Use the root orchestration script [run-all.sh](./run-all.sh) to start **Ollama**, the **Micronaut backend**, and the **TanStack frontend** together:
 
+```bash
+./run-all.sh
+```
 
-## Feature mockito documentation
+### Script Options
 
+```bash
+./run-all.sh --help
+```
 
-- [https://site.mockito.org](https://site.mockito.org)
+| Flag | Description |
+| ---- | ----------- |
+| `--no-ollama` | Skip auto-starting local `ollama serve` |
+| `--skip-pull` | Skip pulling `mxbai-embed-large` if not already cached |
+| `--with-pgvector` | Start a local `pgvector/pgvector:pg16` Docker container on port `5432` |
 
+Once started:
+- **Frontend UI**: `http://localhost:3000`
+- **Backend Health**: `http://localhost:8080/api/health`
+- **Ollama API**: `http://localhost:11434`
+- **Logs**: `.logs/backend.log`, `.logs/frontend.log`, `.logs/ollama.log`
+- Press `Ctrl+C` to stop all child services cleanly.
 
-## Feature junit-platform-suite-engine documentation
+---
 
+## API Endpoints (`RagController`)
 
-- [https://junit.org/junit5/docs/current/user-guide/#junit-platform-suite-engine-setup](https://junit.org/junit5/docs/current/user-guide/#junit-platform-suite-engine-setup)
+All endpoints are implemented in [RagController.java](./src/main/java/com/llm/app/controller/RagController.java) under `/api`:
 
+| Method | Path | Request Body | Response Model |
+| ------ | ---- | ------------ | -------------- |
+| `POST` | `/api/ask` | `{ "question": "...", "userRole": "..." }` | `QaResponse` (`question`, `userRole`, `answer`, `citations`, `grounded`, `traceId`) |
+| `POST` | `/api/documents` | `{ "folderPath": "...", "department": "...", "sensitivity": "...", "allowedRoles": [...] }` | `IngestResponse` (`status`, `documentsLoaded`, `message`) |
+| `GET` | `/api/health` | — | `HealthResponse` (`status`, `database`, `embeddingModel`) |
+| `GET` | `/api/traces/{traceId}` | Path param `traceId` | `TraceResponse` (`traceId`, `question`, `userRole`, `answer`, `stageLatencies`, `totalLatency`) |
+| `POST` | `/api/clear` | — | `IngestResponse` (`status`, `documentsLoaded`, `message`) |
 
-## Feature jdbc-hikari documentation
+---
 
+## GitHub Pages Deployment (Garuda Linux + `gh` CLI)
 
-- [Micronaut Hikari JDBC Connection Pool documentation](https://micronaut-projects.github.io/micronaut-sql/latest/guide/index.html#jdbc)
+A GitHub Actions workflow is included at [.github/workflows/deploy-pages.yml](./.github/workflows/deploy-pages.yml) to build the TanStack frontend as a static SPA (`GITHUB_PAGES=true`) and deploy it to GitHub Pages.
 
+### Automated Setup on Garuda Linux
 
-## Feature http-session documentation
+Run [scripts/setup-github-pages.sh](./scripts/setup-github-pages.sh):
 
+```bash
+./scripts/setup-github-pages.sh
+```
 
-- [Micronaut HTTP Sessions documentation](https://docs.micronaut.io/latest/guide/index.html#sessions)
+What it does:
+1. Checks for `gh` and installs `github-cli` via `sudo pacman -S --needed github-cli` (or `paru`) on Garuda/Arch Linux if missing.
+2. Runs `gh auth login` if you are not yet authenticated.
+3. Creates an initial commit (if needed) and creates/pushes the GitHub repository via `gh repo create`.
+4. Configures GitHub Pages to deploy from GitHub Actions (`build_type=workflow`) and triggers `deploy-pages.yml`.
 
+> **Note:** Since GitHub Pages serves static assets, point the deployed frontend to your hosted Micronaut backend either via the **API Target Override** card on the **Traces & Health** page or by passing `api_base_url` when triggering `workflow_dispatch`.
 
-## Feature langchain4j-agentic documentation
+---
 
+## Project Structure
 
-- [Micronaut LangChain4j Agentic documentation](https://micronaut-projects.github.io/micronaut-mcp/latest/guide/#agenticService)
-
-
-- [https://docs.langchain4j.dev/tutorials/agents](https://docs.langchain4j.dev/tutorials/agents)
-
-
+```text
+.
+├── .github/workflows/deploy-pages.yml   # GitHub Pages SPA build & deploy workflow
+├── docs/media/                          # Step-by-step PNGs, GIF, and MP4 walkthrough
+├── frontend/                            # React + TanStack Start/Router/Query frontend
+│   ├── src/components/                  # Header, Footer, ThemeToggle, HealthPill, AnswerCard
+│   ├── src/lib/                         # API client, types, TanStack Query options, session store
+│   ├── src/routes/                      # /, /documents, /traces, /about, __root.tsx
+│   └── vite.config.ts                   # /api proxy + GitHub Pages SPA build config
+├── scripts/setup-github-pages.sh        # Garuda Linux gh CLI + GitHub Pages bootstrapper
+├── src/main/java/com/llm/app/           # Micronaut controller, models, services, exceptions
+├── problem_statement.md                 # Assignment specification & metrics rubric
+└── run-all.sh                           # Start Ollama, Micronaut backend, and frontend together
+```

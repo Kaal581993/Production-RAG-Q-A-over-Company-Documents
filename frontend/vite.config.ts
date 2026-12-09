@@ -7,8 +7,12 @@ import { defineConfig } from "vite";
 
 const backendTarget =
 	process.env.VITE_RAG_BACKEND_URL || "http://localhost:8080";
+const isGithubPages = process.env.GITHUB_PAGES === "true";
+const rawBase = process.env.VITE_BASE_PATH || "/";
+const normalizedBase = rawBase.endsWith("/") ? rawBase : `${rawBase}/`;
 
 const config = defineConfig({
+	base: isGithubPages ? normalizedBase : "/",
 	resolve: { tsconfigPaths: true },
 	server: {
 		proxy: {
@@ -26,7 +30,21 @@ const config = defineConfig({
 			},
 		},
 	},
-	plugins: [devtools(), netlify(), tailwindcss(), tanstackStart(), viteReact()],
+	plugins: [
+		devtools(),
+		...(!isGithubPages ? [netlify()] : []),
+		tailwindcss(),
+		tanstackStart(
+			isGithubPages
+				? {
+						spa: {
+							enabled: true,
+						},
+					}
+				: undefined,
+		),
+		viteReact(),
+	],
 });
 
 export default config;
