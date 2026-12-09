@@ -1,0 +1,6 @@
+applicationType: default
+defaultPackage: com.llm.app
+testFramework: junit
+sourceLanguage: java
+buildTool: gradle_kotlin
+features: [app-name, gitignore, gradle, h2, http-client, http-server-jdk, http-session, java, java-application, jdbc-hikari, json-schema, json-schema-validation, junit, junit-params, junit-platform-suite-engine, langchain4j-agentic, langchain4j-ollama, langchain4j-openai, langchain4j-store-pgvector, logback, mcp-http, micronaut-aot, micronaut-build, micronaut-configuration-validation-gradle-plugin, micronaut-http-validation, mockito, properties, readme, serialization-jackson, shade, static-resources, validation]
