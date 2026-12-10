@@ -7,11 +7,9 @@ LOG_DIR="${ROOT_DIR}/.logs"
 
 BACKEND_PORT="${BACKEND_PORT:-8080}"
 FRONTEND_PORT="${FRONTEND_PORT:-3000}"
-OLLAMA_URL="${OLLAMA_URL:-http://localhost:11434}"
-EMBED_MODEL="${OLLAMA_EMBED_MODEL:-mxbai-embed-large}"
+# NVIDIA Nemotron 3 Ultra via Kilo Gateway (OpenAI-compatible)
+KILO_API_KEY="${KILO_API_KEY:-}"
 
-START_OLLAMA=true
-PULL_MODEL=true
 START_PGVECTOR=false
 
 usage() {
@@ -19,29 +17,21 @@ usage() {
 Usage: ./run-all.sh [options]
 
 Starts all CompanyDoc Production RAG services together:
-  1. Ollama server (${OLLAMA_URL}) + embedding model check (${EMBED_MODEL})
-  2. Optional pgvector Docker container (--with-pgvector)
-  3. Micronaut RAG backend (http://localhost:${BACKEND_PORT})
-  4. TanStack React frontend (http://localhost:${FRONTEND_PORT})
+  1. Optional pgvector Docker container (--with-pgvector)
+  2. Micronaut RAG backend (http://localhost:${BACKEND_PORT}) using NVIDIA Nemotron 3 Ultra via Kilo Gateway
+  3. TanStack React frontend (http://localhost:${FRONTEND_PORT})
 
 Options:
-  --no-ollama       Do not auto-start Ollama
-  --skip-pull       Skip pulling ${EMBED_MODEL} if missing
   --with-pgvector   Start a local pgvector Docker container on port 5432
   -h, --help        Show this help message
+
+Environment Variables:
+  KILO_API_KEY      API key for Kilo Gateway (required for Nemotron 3 Ultra)
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
 	case "$1" in
-		--no-ollama)
-			START_OLLAMA=false
-			shift
-			;;
-		--skip-pull)
-			PULL_MODEL=false
-			shift
-			;;
 		--with-pgvector)
 			START_PGVECTOR=true
 			shift
@@ -60,7 +50,6 @@ done
 
 mkdir -p "${LOG_DIR}"
 
-OLLAMA_PID=""
 BACKEND_PID=""
 FRONTEND_PID=""
 PGVECTOR_STARTED=false
@@ -90,7 +79,7 @@ cleanup() {
 	echo ""
 	log "Shutting down services..."
 
-	for pid in "${FRONTEND_PID}" "${BACKEND_PID}" "${OLLAMA_PID}"; do
+	for pid in "${FRONTEND_PID}" "${BACKEND_PID}"; do
 		if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
 			# Kill process group if possible, fallback to PID
 			kill -TERM -- "-${pid}" 2>/dev/null || kill -TERM "${pid}" 2>/dev/null || true
@@ -99,7 +88,7 @@ cleanup() {
 
 	sleep 1
 
-	for pid in "${FRONTEND_PID}" "${BACKEND_PID}" "${OLLAMA_PID}"; do
+	for pid in "${FRONTEND_PID}" "${BACKEND_PID}"; do
 		if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
 			kill -KILL -- "-${pid}" 2>/dev/null || kill -KILL "${pid}" 2>/dev/null || true
 		fi
@@ -120,6 +109,13 @@ require_cmd java
 require_cmd node
 require_cmd npm
 require_cmd curl
+
+# Check KILO_API_KEY
+if [[ -z "${KILO_API_KEY}" ]]; then
+	err "KILO_API_KEY environment variable is required for NVIDIA Nemotron 3 Ultra via Kilo Gateway"
+	err "Get your API key from https://kilo.ai and set: export KILO_API_KEY=your-key"
+	exit 1
+fi
 
 # 1. Optional pgvector container
 if [[ "${START_PGVECTOR}" == "true" ]]; then
@@ -143,47 +139,12 @@ if [[ "${START_PGVECTOR}" == "true" ]]; then
 	fi
 fi
 
-# 2. Ollama service
-if [[ "${START_OLLAMA}" == "true" ]]; then
-	if curl -sf "${OLLAMA_URL}/api/tags" >/dev/null 2>&1; then
-		log "Ollama is already running at ${OLLAMA_URL}."
-	elif command -v ollama >/dev/null 2>&1; then
-		log "Starting Ollama server..."
-		setsid ollama serve >"${LOG_DIR}/ollama.log" 2>&1 &
-		OLLAMA_PID=$!
-
-		for _ in $(seq 1 30); do
-			if curl -sf "${OLLAMA_URL}/api/tags" >/dev/null 2>&1; then
-				break
-			fi
-			sleep 1
-		done
-
-		if ! curl -sf "${OLLAMA_URL}/api/tags" >/dev/null 2>&1; then
-			warn "Ollama did not become ready in time; check ${LOG_DIR}/ollama.log"
-		else
-			log "Ollama is ready at ${OLLAMA_URL}."
-		fi
-	else
-		warn "ollama not found in PATH — skipping Ollama startup."
-	fi
-
-	if [[ "${PULL_MODEL}" == "true" ]] && command -v ollama >/dev/null 2>&1; then
-		if curl -sf "${OLLAMA_URL}/api/tags" >/dev/null 2>&1; then
-			if ! ollama list 2>/dev/null | awk 'NR>1 {print $1}' | grep -q "^${EMBED_MODEL}"; then
-				log "Pulling embedding model '${EMBED_MODEL}'..."
-				ollama pull "${EMBED_MODEL}" || warn "Failed to pull ${EMBED_MODEL}; continuing anyway."
-			else
-				log "Embedding model '${EMBED_MODEL}' is present."
-			fi
-		fi
-	fi
-fi
-
-# 3. Micronaut backend
+# 2. Micronaut backend
 log "Starting Micronaut RAG backend (port ${BACKEND_PORT})..."
+log "Using NVIDIA Nemotron 3 Ultra via Kilo Gateway for chat, mxbai-embed-large for embeddings"
 (
 	cd "${ROOT_DIR}"
+	export KILO_API_KEY
 	exec ./gradlew run --no-daemon
 ) >"${LOG_DIR}/backend.log" 2>&1 &
 BACKEND_PID=$!
@@ -209,7 +170,7 @@ else
 	warn "Backend did not respond to /api/health within 90s — check ${LOG_DIR}/backend.log (continuing to start frontend)."
 fi
 
-# 4. TanStack React frontend
+# 3. TanStack React frontend
 if [[ ! -d "${FRONTEND_DIR}/node_modules" ]]; then
 	log "Installing frontend dependencies..."
 	(cd "${FRONTEND_DIR}" && npm install)
@@ -240,9 +201,7 @@ log "============================================================"
 log "  All services are running!"
 log "  Frontend UI : http://localhost:${FRONTEND_PORT}"
 log "  Backend API : http://localhost:${BACKEND_PORT}/api/health"
-if [[ "${START_OLLAMA}" == "true" ]]; then
-	log "  Ollama API  : ${OLLAMA_URL}"
-fi
+log "  LLM Model   : NVIDIA Nemotron 3 Ultra via Kilo Gateway"
 log "  Logs        : ${LOG_DIR}/"
 log "  Press Ctrl+C to stop all services."
 log "============================================================"

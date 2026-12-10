@@ -1,8 +1,10 @@
 package com.llm.app.model;
 
+import io.micronaut.serde.annotation.Serdeable;
 import java.sql.Timestamp;
 import java.util.List;
 
+@Serdeable
 public record DocumentChunk(
         String chunkId,        // unique id like "hr_travel_policy:4"
         String docId,          // stable identifier for citations

@@ -15,17 +15,18 @@ import java.util.concurrent.ConcurrentHashMap;
 public class EmbeddingService {
 
     private final EmbeddingModel embeddingModel;
+    private final String modelName;
+    private final int expectedDimension;
 
 
     // Why: Read from application.properties with sensible defaults
-    @Value("${rag.embedding.model:mxbai-embed-large}")
-    private final String modelName;
-
-    @Value("${rag.embedding.dimension:384}")
-    private final int expectedDimension;
 
     @Inject
-    public EmbeddingService(EmbeddingModel embeddingModel, String modelName, int expectedDimension) {
+    public EmbeddingService(
+            EmbeddingModel embeddingModel,
+            @Value("${rag.embedding.model:mxbai-embed-large}") String modelName,
+            @Value("${rag.embedding.dimension:384}") int expectedDimension
+    ) {
         this.embeddingModel = embeddingModel;
         this.modelName = modelName;
         this.expectedDimension = expectedDimension;

@@ -1,8 +1,10 @@
 package com.llm.app.model;
 
+import io.micronaut.serde.annotation.Serdeable;
 import java.util.List;
 import java.util.Map;
 
+@Serdeable
 public record Trace(
         String traceId,
         String question,

@@ -95,7 +95,7 @@ micronaut {
 
 tasks.named<io.micronaut.gradle.docker.MicronautDockerfile>("dockerfile") {
 
-    baseImage = "eclipse-temurin:25-jre"
+    baseImage = "eclipse-temurin:21-jre"
 }
 
 

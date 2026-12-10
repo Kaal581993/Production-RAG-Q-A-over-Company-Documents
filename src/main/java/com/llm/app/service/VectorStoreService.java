@@ -19,20 +19,12 @@ import java.sql.Timestamp;
 import java.util.List;
 import java.util.ArrayList;
 import java.util.stream.Collectors;
-
 @Singleton
 public class VectorStoreService {
 
-    @Inject
-    EmbeddingStore<TextSegment> embeddingStore;
-
-    @Value("${rag.vectorstore.table:document_chunks}")
+    private final EmbeddingStore<TextSegment> embeddingStore;
     private final String tableName;
-
-    @Value("${rag.vectorstore.distance:cosine}")
     private final String distanceMetric;
-
-    @Value("${rag.top-k:5}")
     private final int defaultTopK;
 
 
@@ -59,34 +51,14 @@ public class VectorStoreService {
     @Inject
     public VectorStoreService(
             EmbeddingStore<TextSegment> embeddingStore,
-            String tableName,
-            String distanceMetric,
-            int defaultTopK
+            @Value("${rag.vectorstore.table:document_chunks}") String tableName,
+            @Value("${rag.vectorstore.distance:cosine}") String distanceMetric,
+            @Value("${rag.top-k:5}") int defaultTopK
     ) {
         this.embeddingStore = embeddingStore;
         this.tableName = tableName;
         this.distanceMetric = distanceMetric;
         this.defaultTopK = defaultTopK;
-
-        /**
-         *
-         * @Inject tells Micronaut to use this constructor for dependency injection
-         * All four dependencies are passed as parameters: EmbeddingStore and the
-         * three @Value configuration fields
-         *
-         * Micronaut will automatically inject the values from @Value annotations
-         * into the constructor parameters
-         *
-         * This ensures the object is fully initialized when created and all fields
-         * are immutable (final)
-         *
-         * Your current constructor manually sets distanceMetric and defaultTopK to
-         * hardcoded values, which defeats the purpose of the @Value annotations.
-         *
-         * The constructor should accept all four values as parameters and assign them.
-         *
-         *
-         * */
     }
 
 
